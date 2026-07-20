@@ -26,6 +26,7 @@ from meccha_chameleon_tools.config import Config, save_config, load_config
 from meccha_chameleon_tools.translations import _tr, LANGUAGE_NAMES
 from meccha_chameleon_tools.camouflage import ensure_bridge_ready, paint_now, paint_start, paint_single, stop_paint, is_bridge_alive, send_preview, send_unpreview
 from meccha_chameleon_tools import updater
+from meccha_chameleon_tools.platform_utils import is_running_under_wine
 
 
 # ---------------------------------------------------------------------------
@@ -300,6 +301,35 @@ def draw_radar(painter, cam, local_pos, players, radar_cx, radar_cy, radar_size,
         painter.setPen(Qt.NoPen)
         painter.setBrush(color_rgba)
         painter.drawEllipse(int(rx - 2), int(ry - 2), 5, 5)
+
+
+def draw_radar_collectibles(painter, cam, local_pos, actors, radar_cx, radar_cy, radar_size, radar_range):
+    """Overlay small yellow triangles on the radar for known Collectible actors."""
+    if not actors:
+        return
+    half = radar_size / 2
+    cam_yaw = math.radians(cam["rot"][1])
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor(255, 220, 60, 220))
+    for a in actors:
+        pos = a.get("pos")
+        if not pos:
+            continue
+        dx = pos[0] - local_pos[0]
+        dz = pos[2] - local_pos[2]
+        d2d = math.sqrt(dx * dx + dz * dz)
+        if d2d > radar_range or d2d < 1.0:
+            continue
+        angle = math.atan2(dx, dz) - cam_yaw
+        r = (d2d / radar_range) * (half - 8)
+        rx = radar_cx + r * math.sin(angle)
+        ry = radar_cy - r * math.cos(angle)
+        tri = QPolygonF([
+            QPointF(rx, ry - 4),
+            QPointF(rx - 3.5, ry + 3),
+            QPointF(rx + 3.5, ry + 3),
+        ])
+        painter.drawPolygon(tri)
 
 
 ES = "\u26a0 "
@@ -904,6 +934,12 @@ class Menu(QWidget):
             clo.addWidget(self._chk(label, cfg))
         lo.addWidget(card)
 
+        card, clo = self._card()
+        clo.addWidget(self._section_header(_tr("EXTRAS")))
+        clo.addWidget(self._chk(_tr("Outline ESP (double stroke)"), "outline_esp"))
+        clo.addWidget(self._chk(_tr("Color Sampler (screen center)"), "color_sampler"))
+        lo.addWidget(card)
+
         lo.addStretch()
 
     def _build_health_tab(self):
@@ -990,6 +1026,20 @@ class Menu(QWidget):
                                self._spin(int(self.config.radar_range), 1000, 50000, 500,
                                           lambda v: setattr(self.config, "radar_range", float(v))))
         clo.addLayout(rr)
+        clo.addWidget(self._chk(_tr("Show Collectibles"), "radar_show_collectibles"))
+        lo.addWidget(card)
+
+        card, clo = self._card()
+        clo.addWidget(self._section_header(_tr("PROXIMITY BEEP"), self.C["warn"]))
+        clo.addWidget(self._chk(_tr("Beep on nearby enemies"), "proximity_beep"))
+        pdr = self._labeled_row(_tr("Trigger Distance:"),
+                                self._spin(int(self.config.proximity_beep_dist), 200, 20000, 100,
+                                           lambda v: setattr(self.config, "proximity_beep_dist", float(v))))
+        clo.addLayout(pdr)
+        pcr = self._labeled_row(_tr("Cooldown (ms):"),
+                                self._spin(self.config.proximity_beep_cooldown_ms, 200, 10000, 100,
+                                           lambda v: setattr(self.config, "proximity_beep_cooldown_ms", v)))
+        clo.addLayout(pcr)
         lo.addWidget(card)
 
         lo.addStretch()
@@ -1025,6 +1075,11 @@ class Menu(QWidget):
                                self._spin(int(self.config.aimbot_target_offset), -200, 200, 1,
                                           lambda v: setattr(self.config, "aimbot_target_offset", float(v))))
         clo.addLayout(ar)
+        clo.addWidget(self._chk(_tr("Humanize (bezier curve)"), "aimbot_humanize"))
+        cr = self._labeled_row(_tr("Curve Offset:"),
+                               self._spin(self.config.aimbot_curve_offset, 0.0, 1.0, 0.05,
+                                          lambda v: setattr(self.config, "aimbot_curve_offset", v), double=True))
+        clo.addLayout(cr)
         lo.addWidget(card)
 
         card, clo = self._card()
@@ -1094,6 +1149,21 @@ class Menu(QWidget):
         clo.addWidget(info)
         lo.addWidget(card)
 
+        card, clo = self._card()
+        clo.addWidget(self._section_header(_tr("PYMEM PLAYER MODS"), self.C["accent2"]))
+        clo.addWidget(self._chk(_tr("Freecam (WASD/QE)"), "freecam_enabled"))
+        fsr = self._labeled_row(_tr("Freecam Speed:"),
+                                self._spin(int(self.config.freecam_speed), 50, 5000, 50,
+                                           lambda v: setattr(self.config, "freecam_speed", float(v))))
+        clo.addLayout(fsr)
+        clo.addWidget(self._chk(_tr("Fly Mode"), "fly_enabled"))
+        clo.addWidget(self._chk(_tr("Godmode"), "godmode_enabled"))
+        pinfo = QLabel(_tr("Fly/God rewrite MovementMode+CanBeDamaged periodically."))
+        pinfo.setStyleSheet(f"color: {self.C['text_dim']}; font-size: 10px;")
+        pinfo.setWordWrap(True)
+        clo.addWidget(pinfo)
+        lo.addWidget(card)
+
         lo.addStretch()
 
     def _build_camouflage_tab(self):
@@ -1135,6 +1205,19 @@ class Menu(QWidget):
             )
             btn.clicked.connect(cmd)
             clo.addWidget(btn)
+        lo.addWidget(card)
+
+        card, clo = self._card()
+        clo.addWidget(self._section_header(_tr("HUMANIZE"), self.C["cyan"]))
+        clo.addWidget(self._chk(_tr("Humanize paint strokes"), "humanize_paint"))
+        gr = self._labeled_row(_tr("Skip stroke %:"),
+                               self._spin(self.config.humanize_gap_pct, 0.0, 50.0, 0.5,
+                                          lambda v: setattr(self.config, "humanize_gap_pct", v), double=True))
+        clo.addLayout(gr)
+        jr = self._labeled_row(_tr("Delay jitter (ms):"),
+                               self._spin(self.config.humanize_delay_jitter_ms, 0, 500, 10,
+                                          lambda v: setattr(self.config, "humanize_delay_jitter_ms", v)))
+        clo.addLayout(jr)
         lo.addWidget(card)
 
         lo.addStretch()
@@ -1283,6 +1366,7 @@ class Overlay(QWidget):
         super().__init__()
         self.esp = esp
         self.config = config
+        self._is_wine = is_running_under_wine()
         self.setWindowFlags(
             Qt.FramelessWindowHint
             | Qt.WindowStaysOnTopHint
@@ -1291,6 +1375,12 @@ class Overlay(QWidget):
         )
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        # Fixes flicker/ghosting under Wine: no system-drawn background, and
+        # let the painter overwrite instead of composite so transparent regions
+        # are actually cleared each frame.
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        if self._is_wine:
+            self.setAttribute(Qt.WA_PaintOnScreen, False)
         self.setWindowTitle("Meccha Chameleon Tools - Overlay")
         self._key_states = {}
         self._cursor_shown = True
@@ -1303,6 +1393,19 @@ class Overlay(QWidget):
         # blocks on memory reads (fixes lag) and keeps camera+positions coherent.
         self._snapshot = {"cam": None, "players": [], "actors": [], "ok": False}
         self._snapshot_lock = threading.Lock()
+        # Hot cache for values that change slowly but are consulted every worker
+        # tick (500ms TTL). Cleared when the world pointer changes (map switch).
+        self._hot_cache = {}
+        self._hot_cache_stamp = 0.0
+        self._hot_world_ptr = 0
+        # State for player-mod hotkeys/beep
+        self._freecam_prev = False
+        self._fly_prev = False
+        self._god_prev = False
+        self._last_beep_tick = 0
+        self._color_sample_hex = "#000000"
+        self._color_sample_rgb = (0, 0, 0)
+        self._color_sample_tick = 0
         self._cached_w = 1920
         self._cached_h = 1080
         self._tracked = {}          # ps key -> {"data":..., "last_seen": monotonic}
@@ -1329,7 +1432,25 @@ class Overlay(QWidget):
     def _find_game_window(self):
         try:
             import win32gui
-            return win32gui.FindWindow(None, "Chameleon  ")
+            hwnd = win32gui.FindWindow(None, "Chameleon  ")
+            if hwnd:
+                return hwnd
+            # Wine can eat trailing whitespace / normalize the title, so fall
+            # back to a case-insensitive prefix scan over all top-level windows.
+            found = [0]
+
+            def _enum(h, _):
+                try:
+                    title = win32gui.GetWindowText(h) or ""
+                    if title.strip().lower().startswith("chameleon"):
+                        found[0] = h
+                        return False
+                except Exception:
+                    pass
+                return True
+
+            win32gui.EnumWindows(_enum, None)
+            return found[0]
         except Exception:
             return 0
 
@@ -1406,6 +1527,22 @@ class Overlay(QWidget):
             self.esp.player_mod(1.0, 1.0)
             self._player_mod_active = False
 
+        # ------------------------------------------------------------------
+        # Freecam / Fly / Godmode: sync state on the config → esp bridge, and
+        # drive WASD/QE movement when freecam is on.
+        # ------------------------------------------------------------------
+        if self.config.freecam_enabled != self._freecam_prev:
+            self.esp.toggle_freecam(self.config.freecam_enabled)
+            self._freecam_prev = self.config.freecam_enabled
+        if self.config.fly_enabled != self._fly_prev:
+            self.esp.set_fly_mode(self.config.fly_enabled)
+            self._fly_prev = self.config.fly_enabled
+        if self.config.godmode_enabled != self._god_prev:
+            self.esp.set_godmode(self.config.godmode_enabled)
+            self._god_prev = self.config.godmode_enabled
+        if self.config.freecam_enabled:
+            self._drive_freecam_keys()
+
     # -----------------------------------------------------------------------
     # Background ESP reader — keeps all memory reads off the paint thread.
     # -----------------------------------------------------------------------
@@ -1429,12 +1566,30 @@ class Overlay(QWidget):
             time.sleep(0.002)
 
     def _build_snapshot(self):
+        cfg = self.config
+        now = time.monotonic()
+        # Hot cache: cheap pointers that only change on map/world swap. 500ms TTL.
+        world_ptr = self.esp._get_world()
+        if world_ptr != self._hot_world_ptr:
+            self._hot_cache.clear()
+            self._hot_world_ptr = world_ptr
+            self._hot_cache_stamp = 0.0
+        if (now - self._hot_cache_stamp) > 0.5:
+            self._hot_cache_stamp = now
+            try:
+                self._hot_cache["local_controller"] = self.esp._get_local_controller(world_ptr) if world_ptr else 0
+                gs_off = self.esp.offsets.get("UWorld::GameState", 0)
+                gs = rp(self.esp.pm, world_ptr + gs_off) if world_ptr else 0
+                self._hot_cache["gamestate_ptr"] = gs
+                pa_off = self.esp.offsets.get("AGameStateBase::PlayerArray", 0)
+                self._hot_cache["playerarray_addr"] = (gs + pa_off) if gs else 0
+            except Exception:
+                pass
+
         cam = self.esp.get_camera()
         if not cam:
             return {"cam": None, "players": [], "actors": [], "ok": False, "off": False}
 
-        cfg = self.config
-        now = time.monotonic()
         current = {}
         try:
             for pdata in self.esp.iter_players(
@@ -1496,11 +1651,13 @@ class Overlay(QWidget):
                 del self._tracked[ps]
 
         actors = []
-        if cfg.draw_all:
+        want_actors = cfg.draw_all or (cfg.radar_enabled and cfg.radar_show_collectibles)
+        if want_actors:
+            max_d = cfg.draw_all_max_distance if cfg.draw_all else max(cfg.radar_range, cfg.draw_all_max_distance)
             try:
                 for adata in self.esp.iter_actors(max_actors=500, class_filter="Collectible"):
                     d = dist(adata["pos"], cam["loc"])
-                    if d > cfg.draw_all_max_distance:
+                    if d > max_d:
                         continue
                     actors.append({"pos": adata["pos"], "class_name": adata.get("class_name", "")})
             except Exception:
@@ -1526,16 +1683,59 @@ class Overlay(QWidget):
     def _apply_aim(self, snap):
         cfg = self.config
         best_target = snap.get("best_target")
-        if not best_target:
+        if best_target:
+            if cfg.magnet_enabled and self._magnet_key_held():
+                self._magnet_at(best_target[0], best_target[1])
+            elif cfg.aimbot_enabled and self._aim_key_held():
+                self._aim_at(best_target[0], best_target[1])
+        if cfg.proximity_beep:
+            self._maybe_beep(snap)
+
+    def _maybe_beep(self, snap):
+        cfg = self.config
+        cam = snap.get("cam")
+        if not cam:
             return
-        if cfg.magnet_enabled and self._magnet_key_held():
-            self._magnet_at(best_target[0], best_target[1])
-        elif cfg.aimbot_enabled and self._aim_key_held():
-            self._aim_at(best_target[0], best_target[1])
+        players = snap.get("players", [])
+        threshold = cfg.proximity_beep_dist
+        closest = None
+        for p in players:
+            if p.get("is_local"):
+                continue
+            if cfg.enemy_only and not p.get("is_enemy", False):
+                continue
+            try:
+                d = dist(p["pos"], cam["loc"])
+            except Exception:
+                continue
+            if d < threshold and (closest is None or d < closest):
+                closest = d
+        if closest is None:
+            return
+        try:
+            now_tick = ctypes.windll.kernel32.GetTickCount()
+        except Exception:
+            now_tick = int(time.time() * 1000)
+        if now_tick - self._last_beep_tick < cfg.proximity_beep_cooldown_ms:
+            return
+        self._last_beep_tick = now_tick
+        try:
+            import winsound
+            winsound.Beep(800, 80)
+        except Exception:
+            pass
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        # Source composition forces transparent regions to be cleared instead of
+        # accumulating with previous frames — kills the Wine ghost trail.
+        try:
+            painter.setCompositionMode(QPainter.CompositionMode_Source)
+            painter.fillRect(self.rect(), Qt.transparent)
+            painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        except Exception:
+            pass
         font = QFont("Consolas", 10)
         painter.setFont(font)
 
@@ -1624,6 +1824,15 @@ class Overlay(QWidget):
             rot = pdata.get("rot")
             hw = self.config.box_height_world / 3.0
             pen_width = max(1, self.config.line_thickness)
+            if self.config.outline_esp and (self.config.box_esp or self.config.corner_box):
+                # Outer black stroke drawn first so the coloured stroke draws on top.
+                outline_w = pen_width + 2
+                if self.config.corner_box:
+                    draw_corner_box(painter, pos, cam, w, h,
+                                    self.config.box_height_world, hw, rot, (0, 0, 0), scale, 0.25, outline_w)
+                else:
+                    draw_2d_box(painter, pos, cam, w, h,
+                                self.config.box_height_world, hw, rot, (0, 0, 0), scale, outline_w)
             if self.config.box_esp and not self.config.corner_box:
                 draw_2d_box(painter, pos, cam, w, h,
                             self.config.box_height_world, hw, rot, color, scale, pen_width)
@@ -1726,11 +1935,68 @@ class Overlay(QWidget):
                        radar_x, radar_y,
                        self.config.radar_size, self.config.radar_range,
                        self.config.radar_color, self.config.radar_opacity)
+            if self.config.radar_show_collectibles:
+                draw_radar_collectibles(painter, cam, local_pos, snap.get("actors", []),
+                                        radar_x, radar_y,
+                                        self.config.radar_size, self.config.radar_range)
+
+        if self.config.color_sampler:
+            self._draw_color_sampler(painter, w, h)
 
     def _draw_dot(self, painter, cx, cy, r, color):
         painter.setPen(Qt.NoPen)
         painter.setBrush(QColor(*color))
         painter.drawEllipse(int(cx - r), int(cy - r), r * 2, r * 2)
+
+    def _sample_screen_center_color(self):
+        """Sample average RGB of a 20x20 patch at the screen centre (step 4)."""
+        try:
+            user32 = ctypes.windll.user32
+            gdi32 = ctypes.windll.gdi32
+            hdc = user32.GetDC(0)
+            if not hdc:
+                return None
+            cx = user32.GetSystemMetrics(0) // 2
+            cy = user32.GetSystemMetrics(1) // 2
+            r_sum = g_sum = b_sum = 0
+            samples = 0
+            for dy in range(-10, 10, 4):
+                for dx in range(-10, 10, 4):
+                    px = gdi32.GetPixel(hdc, cx + dx, cy + dy)
+                    if px < 0:
+                        continue
+                    r_sum += px & 0xFF
+                    g_sum += (px >> 8) & 0xFF
+                    b_sum += (px >> 16) & 0xFF
+                    samples += 1
+            user32.ReleaseDC(0, hdc)
+            if samples == 0:
+                return None
+            return (r_sum // samples, g_sum // samples, b_sum // samples)
+        except Exception:
+            return None
+
+    def _draw_color_sampler(self, painter, w, h):
+        """Show an 80x80 average-colour swatch in the top-left with the hex code."""
+        # Throttle GDI calls to ~10Hz so we don't melt the CPU in the paint path.
+        try:
+            now_tick = ctypes.windll.kernel32.GetTickCount()
+        except Exception:
+            now_tick = 0
+        if now_tick - self._color_sample_tick > 100:
+            self._color_sample_tick = now_tick
+            rgb = self._sample_screen_center_color()
+            if rgb is not None:
+                self._color_sample_rgb = rgb
+                self._color_sample_hex = "#{:02X}{:02X}{:02X}".format(*rgb)
+        r, g, b = self._color_sample_rgb
+        painter.setPen(QPen(QColor(255, 255, 255, 200), 1))
+        painter.setBrush(QColor(r, g, b))
+        painter.drawRect(10, 70, 80, 80)
+        # Choose black or white text depending on swatch luminance.
+        text_color = QColor(0, 0, 0) if (r * 0.30 + g * 0.59 + b * 0.11) > 140 else QColor(255, 255, 255)
+        painter.setPen(QPen(text_color))
+        painter.drawText(14, 115, self._color_sample_hex)
 
     # -----------------------------------------------------------------------
     # Aimbot
@@ -1848,9 +2114,61 @@ class Overlay(QWidget):
         dz = target_pos[2] - camera["loc"][2]
         target_rot = self._vector_to_rotation((dx, dy, dz))
         smooth = self.config.aimbot_smooth
-        new_pitch = current[0] + (target_rot[0] - current[0]) * smooth
-        new_yaw = current[1] + (target_rot[1] - current[1]) * smooth
+        if self.config.aimbot_humanize:
+            # Second-order interpolation: aim at a midpoint that's biased
+            # perpendicular to the direct path so the crosshair curves in
+            # rather than snapping in a straight line.
+            import random
+            dp = target_rot[0] - current[0]
+            dy_ = target_rot[1] - current[1]
+            perp = self.config.aimbot_curve_offset * random.uniform(-1.0, 1.0)
+            mid_pitch = current[0] + dp * 0.5 + dy_ * perp
+            mid_yaw = current[1] + dy_ * 0.5 - dp * perp
+            step1_pitch = current[0] + (mid_pitch - current[0]) * smooth
+            step1_yaw = current[1] + (mid_yaw - current[1]) * smooth
+            new_pitch = step1_pitch + (target_rot[0] - step1_pitch) * smooth
+            new_yaw = step1_yaw + (target_rot[1] - step1_yaw) * smooth
+        else:
+            new_pitch = current[0] + (target_rot[0] - current[0]) * smooth
+            new_yaw = current[1] + (target_rot[1] - current[1]) * smooth
         self._write_control_rotation((new_pitch, new_yaw, current[2]))
+
+    def _drive_freecam_keys(self):
+        """Poll WASD/QE and translate them into freecam position deltas.
+
+        Movement runs relative to the current freecam rotation. Speed comes
+        from config.freecam_speed (units per second) and we scale by the
+        50ms key-poll tick so it stays framerate-independent.
+        """
+        pos = getattr(self.esp, "_freecam_pos", None)
+        rot = getattr(self.esp, "_freecam_rot", None)
+        if pos is None or rot is None:
+            return
+        forward, right, up = rotation_to_axes(rot)
+        dt = 0.05  # matches key_timer interval
+        step = self.config.freecam_speed * dt
+        vk = ctypes.windll.user32.GetAsyncKeyState
+        moved = False
+        if vk(0x57) & 0x8000:  # W
+            pos[0] += forward[0] * step; pos[1] += forward[1] * step; pos[2] += forward[2] * step
+            moved = True
+        if vk(0x53) & 0x8000:  # S
+            pos[0] -= forward[0] * step; pos[1] -= forward[1] * step; pos[2] -= forward[2] * step
+            moved = True
+        if vk(0x44) & 0x8000:  # D
+            pos[0] += right[0] * step; pos[1] += right[1] * step; pos[2] += right[2] * step
+            moved = True
+        if vk(0x41) & 0x8000:  # A
+            pos[0] -= right[0] * step; pos[1] -= right[1] * step; pos[2] -= right[2] * step
+            moved = True
+        if vk(0x45) & 0x8000:  # E
+            pos[2] += step
+            moved = True
+        if vk(0x51) & 0x8000:  # Q
+            pos[2] -= step
+            moved = True
+        if moved:
+            self.esp._freecam_pos = pos
 
     def _magnet_at(self, target_pos, camera):
         """Magnet aim: instant snap with smoothing option."""

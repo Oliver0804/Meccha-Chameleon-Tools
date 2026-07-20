@@ -20,6 +20,7 @@ from meccha_chameleon_tools.config import Config, load_config, save_config, CONF
 from meccha_chameleon_tools.translations import _tr
 from meccha_chameleon_tools.ui import Menu, Overlay
 from meccha_chameleon_tools.updater import APP_VERSION as __version__
+from meccha_chameleon_tools.platform_utils import is_running_under_wine, set_dpi_aware
 
 
 # Default game directory - user can override via config
@@ -33,17 +34,18 @@ def get_game_dir(config=None):
 
 
 def _set_dpi_aware():
+    # Delegate to platform_utils so the same fallback logic is exercised
+    # everywhere; ignore the return value here.
     try:
-        ctypes.windll.user32.SetProcessDpiAwarenessContext(-4)
+        set_dpi_aware()
     except Exception:
-        try:
-            ctypes.windll.user32.SetProcessDPIAware()
-        except Exception:
-            pass
+        pass
 
 
 def main():
     _set_dpi_aware()
+    if is_running_under_wine():
+        print("[MecchaTools] Running under Wine — enabling compat quirks.")
     app = QApplication(sys.argv)
 
     config = load_config()

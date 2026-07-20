@@ -15,6 +15,9 @@ CONFIG_FILE = os.path.join(_config_dir, "esp_config.json")
 
 @dataclass
 class Config:
+    # Config schema version (bump when adding new fields; older configs are migrated)
+    config_schema_version: int = 2
+
     # Language (EN, DE, FR, ES, CN, JP, KR)
     language: str = "EN"
 
@@ -107,6 +110,29 @@ class Config:
     player_mod_enabled: bool = False
     teleport_collectible_key: str = "Y"
 
+    # Player mods (pymem only): freecam / fly / god
+    freecam_enabled: bool = False
+    freecam_speed: float = 800.0
+    fly_enabled: bool = False
+    godmode_enabled: bool = False
+
+    # ESP extras (task B)
+    outline_esp: bool = False
+    color_sampler: bool = False
+    radar_show_collectibles: bool = True
+    proximity_beep: bool = False
+    proximity_beep_dist: float = 1500.0
+    proximity_beep_cooldown_ms: int = 1500
+
+    # Camouflage humanize (task D1)
+    humanize_paint: bool = False
+    humanize_gap_pct: float = 8.0
+    humanize_delay_jitter_ms: int = 60
+
+    # Aimbot humanize (task D2)
+    aimbot_humanize: bool = False
+    aimbot_curve_offset: float = 0.15
+
     # Camouflage
     camouflage_enabled: bool = False
     camouflage_status: str = "Ready"
@@ -169,7 +195,25 @@ def config_from_dict(d: dict) -> Config:
     # Flatten bone_indices if stored as list of pairs
     if "bone_indices" in d and isinstance(d["bone_indices"], list):
         d["bone_indices"] = {k: v for k, v in d["bone_indices"]}
+    # Drop keys that the current Config dataclass no longer knows about, so
+    # loading a newer-than-code config never crashes with unexpected kwarg.
+    valid_keys = {f.name for f in Config.__dataclass_fields__.values()}
+    d = {k: v for k, v in d.items() if k in valid_keys}
     return Config(**d)
+
+
+def _migrate_config(d: dict) -> dict:
+    """Bring a legacy config dict up to the current schema by filling defaults.
+
+    Adds any missing fields from the current Config with their default values.
+    Returns the mutated dict for convenience.
+    """
+    defaults = config_to_dict(Config())
+    for k, v in defaults.items():
+        if k not in d:
+            d[k] = v
+    d["config_schema_version"] = defaults["config_schema_version"]
+    return d
 
 
 def save_config(config: Config, path: str = CONFIG_FILE):
@@ -189,6 +233,28 @@ def load_config(path: str = CONFIG_FILE) -> Config:
     try:
         with open(path) as f:
             d = json.load(f)
+    except Exception:
+        return config
+    if not isinstance(d, dict):
+        return config
+    current_ver = int(getattr(Config(), "config_schema_version", 1) or 1)
+    file_ver = int(d.get("config_schema_version", 1) or 1)
+    if file_ver < current_ver:
+        # Backup old file, then migrate + rewrite
+        try:
+            backup = path + f".v{file_ver}.bak"
+            if not os.path.exists(backup):
+                with open(backup, "w") as bf:
+                    json.dump(d, bf, indent=2)
+        except Exception:
+            pass
+        d = _migrate_config(d)
+        try:
+            with open(path, "w") as wf:
+                json.dump(d, wf, indent=2)
+        except Exception:
+            pass
+    try:
         return config_from_dict(d)
     except Exception:
         return config

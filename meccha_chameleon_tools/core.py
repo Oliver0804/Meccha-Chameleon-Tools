@@ -7,8 +7,11 @@ offset resolution, and game state reading.
 import struct
 import math
 import os
+import re
 import sys
 import json
+import time
+import threading
 import pymem
 import ctypes
 import subprocess as _subprocess
@@ -113,7 +116,7 @@ def dist(a, b):
 # Pattern scanner
 # ---------------------------------------------------------------------------
 class PatternScanner:
-    CHUNK_SIZE = 0x200000
+    CHUNK_SIZE = 0x400000
 
     def __init__(self, pm, module_name):
         self.pm = pm
@@ -122,6 +125,7 @@ class PatternScanner:
             raise RuntimeError(f"Module {module_name} not found")
         self.base = self.module.lpBaseOfDll
         self.size = self.module.SizeOfImage
+        self._regex_cache = {}
 
     def _match_at(self, data, offset, pattern, mask):
         for j in range(len(pattern)):
@@ -129,22 +133,42 @@ class PatternScanner:
                 return False
         return True
 
+    def _compile_regex(self, pattern, mask):
+        key = (bytes(pattern), bytes(mask))
+        rx = self._regex_cache.get(key)
+        if rx is not None:
+            return rx
+        parts = []
+        for byte, m in zip(pattern, mask):
+            if m:
+                parts.append(re.escape(bytes([byte])))
+            else:
+                parts.append(b".")
+        rx = re.compile(b"".join(parts), re.DOTALL)
+        self._regex_cache[key] = rx
+        return rx
+
     def scan_all(self, pattern, mask):
         pat_len = len(pattern)
         if pat_len == 0 or self.size == 0:
             return
+        rx = self._compile_regex(pattern, mask)
         step = self.CHUNK_SIZE
+        overlap = pat_len - 1
         for start in range(0, self.size, step):
-            end = min(start + step + pat_len, self.size)
+            end = min(start + step + overlap, self.size)
             read_size = end - start
             try:
                 data = self.pm.read_bytes(self.base + start, read_size)
             except Exception:
                 continue
-            scan_len = len(data) - pat_len
-            for i in range(scan_len):
-                if self._match_at(data, i, pattern, mask):
-                    yield self.base + start + i
+            for m in rx.finditer(data):
+                pos = m.start()
+                # Skip matches that fall entirely in the overlap region — they
+                # will be yielded by the next chunk's own body to avoid dupes.
+                if pos >= step and start + step < self.size:
+                    break
+                yield self.base + start + pos
 
     def scan(self, pattern, mask):
         for addr in self.scan_all(pattern, mask):
@@ -250,12 +274,24 @@ class UObjectArray:
         ptr = rp(self.pm, self.guobject_array + 0x10)
         if not ptr:
             return
+        slot_count = 0x10000
+        slot_size = 0x18
+        chunk_bytes = slot_count * slot_size
         for chunk_idx in range(64):
             chunk = rp(self.pm, ptr + chunk_idx * 8)
             if not chunk:
                 break
-            for within in range(0x10000):
-                obj = rp(self.pm, chunk + within * 0x18)
+            try:
+                raw = self.pm.read_bytes(chunk, chunk_bytes)
+            except Exception:
+                # Fallback to per-slot read if the bulk read fails.
+                for within in range(slot_count):
+                    obj = rp(self.pm, chunk + within * slot_size)
+                    if obj:
+                        yield obj
+                continue
+            mv = memoryview(raw)
+            for obj, _serial, _flags in struct.iter_unpack("<QII", mv):
                 if obj:
                     yield obj
 
@@ -320,11 +356,52 @@ class UObjectArray:
 # ---------------------------------------------------------------------------
 # Offset resolver (resolves FField property chains)
 # ---------------------------------------------------------------------------
+def _offset_cache_path():
+    """Location of the persistent offset cache file.
+
+    Frozen builds write to %LOCALAPPDATA%\\MecchaTools, otherwise under
+    ~/.cache/mecchatools.
+    """
+    if os.name == "nt" or getattr(sys, "frozen", False):
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        return os.path.join(base, "MecchaTools", "offset_cache.json")
+    return os.path.join(os.path.expanduser("~"), ".cache", "mecchatools", "offset_cache.json")
+
+
 class OffsetResolver:
-    def __init__(self, pm, objects):
+    def __init__(self, pm, objects, exe_fingerprint=None):
         self.pm = pm
         self.objects = objects
         self.cache = dict(OFFSETS)
+        self._exe_fingerprint = exe_fingerprint or ""
+        self._persist_disabled = os.environ.get("MECCHA_NO_CACHE") == "1"
+        self._persist_path = _offset_cache_path()
+        self._persist_cache = self._load_persist()
+
+    def _load_persist(self):
+        if self._persist_disabled:
+            return {}
+        try:
+            with open(self._persist_path) as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+        return {}
+
+    def _save_persist(self):
+        if self._persist_disabled:
+            return
+        try:
+            os.makedirs(os.path.dirname(self._persist_path), exist_ok=True)
+            with open(self._persist_path, "w") as f:
+                json.dump(self._persist_cache, f, indent=2)
+        except Exception:
+            pass
+
+    def _persist_key(self, class_name, prop_name):
+        return f"{self._exe_fingerprint}:{class_name}:{prop_name}"
 
     def field_name(self, field):
         return self.objects.fnames.resolve(
@@ -370,6 +447,11 @@ class OffsetResolver:
         key = f"{class_name}::{prop_name}"
         if key in self.cache:
             return self.cache[key]
+        pkey = self._persist_key(class_name, prop_name)
+        persisted = self._persist_cache.get(pkey)
+        if isinstance(persisted, int) and persisted >= 0:
+            self.cache[key] = persisted
+            return persisted
         cls = self.objects.find_class(class_name)
         if not cls:
             return None
@@ -383,6 +465,8 @@ class OffsetResolver:
             offset = self._resolve_on_class(super_cls, prop_name)
         if offset is not None:
             self.cache[key] = offset
+            self._persist_cache[pkey] = int(offset)
+            self._save_persist()
         return offset
 
     def resolve_map(self, mapping):
@@ -454,7 +538,7 @@ class MecchaESP:
             raise RuntimeError("Could not find FNamePool")
         self.objects = UObjectArray(self.pm, self.guobject_array, self.fname_pool)
         self._globals_ok = self._verify_globals()
-        self.resolver = OffsetResolver(self.pm, self.objects)
+        self.resolver = OffsetResolver(self.pm, self.objects, exe_fingerprint=self._exe_fingerprint())
         self.offsets = self.resolver.resolve_map(self.OFFSET_MAP)
         for key in ("FCameraCacheEntry::POV", "FMinimalViewInfo::Location",
                      "FMinimalViewInfo::Rotation", "FMinimalViewInfo::FOV",
@@ -473,6 +557,35 @@ class MecchaESP:
         self.read_u16 = lambda a: struct.unpack("<H", self.pm.read_bytes(a, 2))[0]
         self.read_float = lambda a: struct.unpack("<f", self.pm.read_bytes(a, 4))[0]
         self.write_u64 = lambda a, v: self.pm.write_bytes(a, struct.pack("<Q", v), 8)
+
+    def _exe_fingerprint(self):
+        """Build a versioning key for the persistent offset cache.
+
+        Uses the running game's exe path + file size so that when the game
+        binary changes (patch), the cache is naturally invalidated.
+        """
+        try:
+            path = None
+            handle = self.pm.process_handle
+            if handle:
+                buf = ctypes.create_unicode_buffer(1024)
+                size = ctypes.wintypes.DWORD(1024) if hasattr(ctypes, "wintypes") else None
+                try:
+                    from ctypes import wintypes as _wt
+                    size = _wt.DWORD(1024)
+                    if ctypes.windll.kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                        path = buf.value
+                except Exception:
+                    path = None
+            if not path:
+                path = self.PROCESS_NAME
+            try:
+                exe_size = os.path.getsize(path)
+            except Exception:
+                exe_size = 0
+            return f"{os.path.basename(path)}:{exe_size}"
+        except Exception:
+            return self.PROCESS_NAME
 
     def _scan_guobject_array(self):
         scanner = PatternScanner(self.pm, self.MODULE_NAME)
@@ -971,3 +1084,212 @@ class MecchaESP:
         ok = resp.get("success", False)
         print(f"[CAMO] player_mod {'ok' if ok else 'failed'}: {resp}")
         return ok
+
+    # ------------------------------------------------------------------
+    # Pure-pymem player mods: Freecam / Fly / Godmode (task C)
+    # ------------------------------------------------------------------
+    def _get_local_pawn(self, world=None):
+        world = world or self._get_world()
+        if not world:
+            return 0
+        pc = self._get_local_controller(world)
+        if not pc:
+            return 0
+        return rp(self.pm, pc + self.offsets["APlayerController::AcknowledgedPawn"])
+
+    def _get_pov_addr(self):
+        world = self._get_world()
+        if not world:
+            return 0
+        pc = self._get_local_controller(world)
+        if not pc:
+            return 0
+        cam = rp(self.pm, pc + self.offsets["APlayerController::PlayerCameraManager"])
+        if not cam:
+            return 0
+        cc = cam + self.offsets["APlayerCameraManager::CameraCachePrivate"]
+        return cc + self.offsets["FCameraCacheEntry::POV"]
+
+    def _write_pov(self, position, rotation):
+        pov = self._get_pov_addr()
+        if not pov:
+            return False
+        loc_addr = pov + self.offsets["FMinimalViewInfo::Location"]
+        rot_addr = pov + self.offsets["FMinimalViewInfo::Rotation"]
+        try:
+            self.pm.write_bytes(loc_addr, struct.pack("<ddd", float(position[0]), float(position[1]), float(position[2])), 24)
+            self.pm.write_bytes(rot_addr, struct.pack("<ddd", float(rotation[0]), float(rotation[1]), float(rotation[2])), 24)
+            return True
+        except Exception:
+            return False
+
+    def toggle_freecam(self, enable, position=None, rotation=None):
+        """Enable/disable freecam. When enabled, the worker rewrites POV every 8ms.
+
+        position/rotation seed the freecam pose; if omitted the current camera
+        pose is captured as the starting point.
+        """
+        self._freecam_enabled = bool(enable)
+        if enable:
+            if position is None or rotation is None:
+                cam = self.get_camera() or {"loc": (0.0, 0.0, 0.0), "rot": (0.0, 0.0, 0.0)}
+                if position is None:
+                    position = cam["loc"]
+                if rotation is None:
+                    rotation = cam["rot"]
+            self._freecam_pos = list(map(float, position))
+            self._freecam_rot = list(map(float, rotation))
+        self._ensure_pmods_worker()
+        return True
+
+    def set_fly_mode(self, enable):
+        """Toggle MOVE_Flying + zero gravity on the local pawn's movement component."""
+        self._fly_enabled = bool(enable)
+        self._ensure_pmods_worker()
+        return True
+
+    def set_godmode(self, enable):
+        """Toggle bCanBeDamaged=False on the local pawn (fallback: rewrite max HP)."""
+        self._god_enabled = bool(enable)
+        self._ensure_pmods_worker()
+        return True
+
+    def _ensure_pmods_worker(self):
+        if getattr(self, "_pmods_thread", None) and self._pmods_thread.is_alive():
+            return
+        # Initialise state (idempotent)
+        self._freecam_enabled = getattr(self, "_freecam_enabled", False)
+        self._fly_enabled = getattr(self, "_fly_enabled", False)
+        self._god_enabled = getattr(self, "_god_enabled", False)
+        self._freecam_pos = getattr(self, "_freecam_pos", [0.0, 0.0, 0.0])
+        self._freecam_rot = getattr(self, "_freecam_rot", [0.0, 0.0, 0.0])
+        self._pmods_running = True
+        self._pmods_thread = threading.Thread(target=self._pmods_worker, daemon=True)
+        self._pmods_thread.start()
+
+    def _resolve_movement_offsets(self):
+        """Return (movement_mode_off, gravity_off) or (None, None) on failure."""
+        cache = getattr(self, "_movement_offsets", None)
+        if cache is not None:
+            return cache
+        try:
+            mv_cls = self.objects.find_class("CharacterMovementComponent")
+            if not mv_cls:
+                self._movement_offsets = (None, None)
+                return self._movement_offsets
+            _, mm_off = self.resolver.search_properties(mv_cls, ("MovementMode",))
+            _, gs_off = self.resolver.search_properties(mv_cls, ("GravityScale",))
+            self._movement_offsets = (mm_off if mm_off else None,
+                                       gs_off if gs_off else None)
+        except Exception:
+            self._movement_offsets = (None, None)
+        return self._movement_offsets
+
+    def _get_movement_component(self, pawn):
+        """Best-effort resolve of the Character's CharacterMovement subobject.
+
+        Uses the ACharacter::CharacterMovement offset (cached via resolver).
+        """
+        if not pawn:
+            return 0
+        try:
+            off = self.resolver.resolve("Character", "CharacterMovement")
+            if not off:
+                return 0
+            return rp(self.pm, pawn + off)
+        except Exception:
+            return 0
+
+    def _resolve_god_offsets(self, pawn):
+        """Return (bCanBeDamaged_offset_or_None, health_offset_or_None)."""
+        cache = getattr(self, "_god_offsets", None)
+        if cache is not None:
+            return cache
+        try:
+            cls = self.objects.obj_class(pawn) if pawn else 0
+            damaged_off = None
+            if cls:
+                _, damaged_off = self.resolver.search_properties(cls, ("bCanBeDamaged", "CanBeDamaged"))
+            _, h_off, _, _ = self._resolve_health(pawn, 0) if pawn else ("", -1, "", -1)
+            self._god_offsets = (damaged_off if damaged_off else None,
+                                  h_off if h_off and h_off >= 0 else None)
+        except Exception:
+            self._god_offsets = (None, None)
+        return self._god_offsets
+
+    def _pmods_worker(self):
+        """Shared worker for freecam / fly / godmode.
+
+        Freecam rewrites the camera POV every ~8ms; fly and god rewrite
+        MovementMode/GravityScale and CanBeDamaged/health on 200ms and
+        500ms intervals respectively.
+        """
+        last_fly = 0.0
+        last_god = 0.0
+        god_max_health = None
+        while getattr(self, "_pmods_running", False):
+            now = time.monotonic()
+            try:
+                if getattr(self, "_freecam_enabled", False):
+                    self._write_pov(self._freecam_pos, self._freecam_rot)
+
+                if getattr(self, "_fly_enabled", False) and (now - last_fly) >= 0.2:
+                    last_fly = now
+                    pawn = self._get_local_pawn()
+                    mv = self._get_movement_component(pawn)
+                    mm_off, gs_off = self._resolve_movement_offsets()
+                    if mv:
+                        if mm_off is not None:
+                            try:
+                                self.pm.write_bytes(mv + mm_off, bytes([5]), 1)
+                            except Exception:
+                                pass
+                        if gs_off is not None:
+                            try:
+                                self.pm.write_bytes(mv + gs_off, struct.pack("<f", 0.0), 4)
+                            except Exception:
+                                pass
+                elif hasattr(self, "_fly_was_on") and self._fly_was_on and not getattr(self, "_fly_enabled", False):
+                    # One-shot restore when turning off
+                    pawn = self._get_local_pawn()
+                    mv = self._get_movement_component(pawn)
+                    mm_off, gs_off = self._resolve_movement_offsets()
+                    if mv:
+                        if mm_off is not None:
+                            try:
+                                self.pm.write_bytes(mv + mm_off, bytes([1]), 1)
+                            except Exception:
+                                pass
+                        if gs_off is not None:
+                            try:
+                                self.pm.write_bytes(mv + gs_off, struct.pack("<f", 1.0), 4)
+                            except Exception:
+                                pass
+                self._fly_was_on = getattr(self, "_fly_enabled", False)
+
+                if getattr(self, "_god_enabled", False) and (now - last_god) >= 0.5:
+                    last_god = now
+                    pawn = self._get_local_pawn()
+                    if pawn:
+                        d_off, h_off = self._resolve_god_offsets(pawn)
+                        wrote = False
+                        if d_off is not None:
+                            try:
+                                self.pm.write_bytes(pawn + d_off, bytes([0]), 1)
+                                wrote = True
+                            except Exception:
+                                pass
+                        if not wrote and h_off is not None:
+                            # Fallback: read the last known "max" health, then
+                            # keep restoring it so damage never sticks.
+                            try:
+                                cur = struct.unpack("<f", self.pm.read_bytes(pawn + h_off, 4))[0]
+                                if god_max_health is None or cur > god_max_health:
+                                    god_max_health = cur
+                                if god_max_health:
+                                    self.pm.write_bytes(pawn + h_off, struct.pack("<f", god_max_health), 4)
+                            except Exception:
+                                pass
+            except Exception:
+                pass
+            time.sleep(0.008)

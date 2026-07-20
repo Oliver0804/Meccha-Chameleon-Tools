@@ -2,7 +2,7 @@ name: Build EXE
 
 on:
   push:
-    branches: [master]
+    branches: [master, "optimize-*"]
     tags: [v*]
   workflow_dispatch:
 
@@ -16,28 +16,44 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
+      - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: '3.11'
+          cache: pip
 
       - name: Install dependencies
         run: |
+          python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install pyinstaller
+          pip install pyinstaller requests
 
-      - name: Build EXE with PyInstaller
-        run: pyinstaller --onefile --windowed --name MecchaCamouflage meccha_chameleon_tools/__main__.py
+      - name: Show versions
+        shell: pwsh
+        run: |
+          python --version
+          pip show pyinstaller PyQt5 pymem pywin32 | Select-String "Name|Version"
+
+      - name: Build EXE via spec (includes native DLL + mesh-profiles)
+        run: pyinstaller --clean --noconfirm meccha_chameleon_tools.spec
+
+      - name: Rename with version tag
+        shell: pwsh
+        run: |
+          $ver = (Get-Content meccha_chameleon_tools/updater.py | Select-String 'APP_VERSION\s*=\s*"([^"]+)"').Matches.Groups[1].Value
+          Rename-Item "dist/Meccha Chameleon Tools.exe" "Meccha.Chameleon.Tools.v$ver.exe"
+          Get-ChildItem dist
 
       - name: Upload EXE as artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MecchaCamouflage
-          path: dist/MecchaCamouflage.exe
+          name: Meccha-Chameleon-Tools-EXE
+          path: dist/*.exe
+          retention-days: 30
 
-      - name: Create Release
+      - name: Attach to release (tag push only)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/MecchaCamouflage.exe
+          files: dist/*.exe
           generate_release_notes: true

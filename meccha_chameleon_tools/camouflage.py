@@ -355,7 +355,7 @@ def _find_and_kill_injector():
 
 def _build_tuning(config=None):
     r, g, b = _parse_color(getattr(config, "fill_color", "#FFFFFF") if config else "#FFFFFF")
-    return {
+    tuning = {
         "stroke_size_texels": getattr(config, "stroke_size_texels", 9.0) if config else 9.0,
         "coverage_step_texels": getattr(config, "coverage_step_texels", 9.0) if config else 9.0,
         "side_source_max_uv": getattr(config, "side_source_max_uv", 0.08) if config else 0.08,
@@ -373,6 +373,14 @@ def _build_tuning(config=None):
         "fill_metallic": getattr(config, "fill_metallic", 1.0) if config else 1.0,
         "fill_roughness": getattr(config, "fill_roughness", 0.0) if config else 0.0,
     }
+    # Humanize hints — sent forward-compatibly. Bridge builds that don't
+    # know these keys will simply ignore them.
+    if config is not None and getattr(config, "humanize_paint", False):
+        gap_pct = float(getattr(config, "humanize_gap_pct", 0.0))
+        tuning["randomize_stroke_order"] = True
+        tuning["skip_stroke_probability"] = max(0.0, min(1.0, gap_pct / 100.0))
+        tuning["stroke_delay_jitter_ms"] = int(getattr(config, "humanize_delay_jitter_ms", 0))
+    return tuning
 
 
 def paint_now(config=None) -> dict:
